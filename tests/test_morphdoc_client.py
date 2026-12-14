@@ -17,6 +17,7 @@ from tidaltolabs.morphdoc import (
     normalize_docx_filename,
     normalize_pdf_filename,
     normalize_themes_payload,
+    strip_loopback_assets,
 )
 
 
@@ -274,3 +275,105 @@ async def test_client_network_timeout_and_invalid_artifacts() -> None:
     with pytest.raises(MorphdocError, match="MORPHDOC_INVALID_ARTIFACT"):
         await cli_bad.render_preview_html(RenderRequest(markdown="# Empty HTML"))
     await async_bad.aclose()
+
+
+def test_strip_loopback_assets_precision() -> None:
+    """验证环回 /renderer/assets/ 清理覆盖多种地址且绝不误伤 Data URI、CDN、相对路径与正文文本。"""
+    sample = (
+        "<html><head>"
+        "<link rel=\"stylesheet\" href=\"http://127.0.0.1:3000/renderer/assets/themes/slate.css\">"
+        "<link rel=stylesheet href=http://127.0.0.1:3000/renderer/assets/unquoted.css>"
+        "<link data-href=\"http://127.0.0.1:3000/renderer/assets/keep-data.css\">"
+        "<link rel=\"stylesheet\" href=\"https://cdn.example.com/renderer/assets/keep.css\">"
+        "<link rel=\"stylesheet\" href=\"http://127.0.0.1.evil.com/renderer/assets/evil.css\">"
+        "<link rel=\"stylesheet\" href=\"/renderer/assets/local.css\">"
+        "<style>"
+        "@import url(\"http://127.0.0.1:3000/renderer/assets/import1.css\");"
+        "@import \"http://localhost:3000/renderer/assets/import2.css\";"
+        "@font-face{font-family:'F';src:url('http://127.0.0.1:3000/renderer/assets/shared/font.woff2');}"
+        "@font-face{font-family:'L';src:url(\"https://localhost:8443/renderer/assets/a.woff2\")}"
+        "@font-face{font-family:'V6';src:url(http://[::1]:9000/renderer/assets/v6.woff2)}"
+        "@font-face{font-family:'Data';src:url('data:font/woff2;base64,AAA')}"
+        ".bg{background-image:url('http://localhost/renderer/assets/bg.png');}"
+        ".safe{background-image:url('/static/logo.png');}"
+        "</style></head><body>"
+        "<div style=\"background:url('http://127.0.0.1:3000/renderer/assets/in.png')\"></div>"
+        "<p>文本 @font-face { 示例 url('http://127.0.0.1:3000/renderer/assets/doc.woff2')</p>"
+        "<p>测试正文链接 http://127.0.0.1:3000/renderer/assets/doc 与 http://127.0.0.1:8080/api</p>"
+        "<code>background:url('http://127.0.0.1:3000/renderer/assets/code.png')</code>"
+        "<script>const s = \"<link href='http://127.0.0.1:3000/renderer/assets/js.css'>\";</script>"
+        "<a href=\"http://127.0.0.1:8080/other\">保留链接</a>"
+        "</body></html>"
+    )
+    cleaned = strip_loopback_assets(sample)
+    assert "themes/slate.css" not in cleaned
+    assert "unquoted.css" not in cleaned
+    assert "import1.css" not in cleaned
+    assert "import2.css" not in cleaned
+    assert "@import none" not in cleaned
+    assert "shared/font.woff2" not in cleaned
+    assert "localhost:8443/renderer/assets/a.woff2" not in cleaned
+    assert "[::1]:9000/renderer/assets/v6.woff2" not in cleaned
+    assert "in.png" not in cleaned
+    assert "background-image:none;" in cleaned
+    # 防误伤校验（data-href、伪造域名、CDN、Data URI、正文、code、script、未闭合文本）
+    assert "keep-data.css" in cleaned
+    assert "127.0.0.1.evil.com/renderer/assets/evil.css" in cleaned
+    assert "https://cdn.example.com/renderer/assets/keep.css" in cleaned
+    assert "href=\"/renderer/assets/local.css\"" in cleaned
+    assert "data:font/woff2;base64,AAA" in cleaned
+    assert "/static/logo.png" in cleaned
+    assert "文本 @font-face { 示例 url('http://127.0.0.1:3000/renderer/assets/doc.woff2')" in cleaned
+    assert "<code>background:url('http://127.0.0.1:3000/renderer/assets/code.png')</code>" in cleaned
+    assert "<script>const s = \"<link href='http://127.0.0.1:3000/renderer/assets/js.css'>\";</script>" in cleaned
+    assert "测试正文链接 http://127.0.0.1:3000/renderer/assets/doc 与 http://127.0.0.1:8080/api" in cleaned
+    assert "http://127.0.0.1:8080/other" in cleaned
+    assert strip_loopback_assets("") == ""
+
+    # 防 ReDoS 线性性能验证（大量未闭合结构与空白串下仍在毫秒级完成）
+    huge_unclosed = "<style>@font-face {" + "http://127.0.0.1/renderer/assets/a " * 2000 + "</style>"
+    assert "http://127.0.0.1/renderer/assets/a" in strip_loopback_assets(huge_unclosed)
+    huge_url_spaces = "<style>http://127.0.0.1/renderer/assets/x url(" + (" " * 4000) + "</style>"
+    assert "url(" in strip_loopback_assets(huge_url_spaces)
+
+
+async def test_client_strip_loopback_assets_switches() -> None:
+    """验证 MorphdocClient 默认启用环回清洗并支持实例级与单次调用级关闭及空白拦截。"""
+    raw_html = (
+        "<html><style>@font-face{src:url('http://127.0.0.1:3100/renderer/assets/x.woff2')}</style>"
+        "<body>OK</body></html>"
+    )
+    only_loopback_link = "<link rel=\"stylesheet\" href=\"http://127.0.0.1:3100/renderer/assets/only.css\">"
+
+    mode = {"payload": raw_html}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"html": mode["payload"], "pageCount": 1})
+
+    async_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cli_default = MorphdocClient("https://morphdoc.local", http_client=async_http)
+    art1 = await cli_default.render_preview_html(RenderRequest(markdown="# Hi"))
+    assert "127.0.0.1:3100" not in art1.html
+    assert "<body>OK</body>" in art1.html
+
+    art2 = await cli_default.render_preview_html(RenderRequest(markdown="# Hi"), strip_loopback=False)
+    assert "127.0.0.1:3100" in art2.html
+
+    cli_disabled = MorphdocClient(
+        "https://morphdoc.local",
+        http_client=async_http,
+        strip_loopback_assets=False,
+    )
+    art3 = await cli_disabled.render_preview_html(RenderRequest(markdown="# Hi"))
+    assert "127.0.0.1:3100" in art3.html
+    art4 = await cli_disabled.render_preview_html(RenderRequest(markdown="# Hi"), strip_loopback=True)
+    assert "127.0.0.1:3100" not in art4.html
+
+    mode["payload"] = only_loopback_link
+    with pytest.raises(MorphdocError, match="MORPHDOC_INVALID_ARTIFACT"):
+        await cli_default.render_preview_html(RenderRequest(markdown="# Only loopback"))
+
+    mode["payload"] = "   \n  "
+    with pytest.raises(MorphdocError, match="MORPHDOC_INVALID_ARTIFACT"):
+        await cli_disabled.render_preview_html(RenderRequest(markdown="# Blank"))
+    await async_http.aclose()

@@ -1,5 +1,11 @@
 # 更新日志（CHANGELOG）
 
+## [0.1.1] - 2026-12-14
+
+### 新增与优化
+- 新增公开工具 `strip_loopback_assets(html)`，精确剥离预览 HTML 中指向 `127.0.0.1` / `localhost` / `[::1]` 任意端口的 `/renderer/assets/` 样式资产引用（`@font-face`、`<link>`、CSS `url(...)`），不误伤 Data URI、相对路径、外部 CDN 与正文文本 URL；
+- `MorphdocClient` 新增 `strip_loopback_assets: bool = True` 默认开关及 `render_preview_html(..., strip_loopback=...)` 单次覆盖支持。
+
 ## [0.1.0] - 2026-12-11
 
 ### 新增

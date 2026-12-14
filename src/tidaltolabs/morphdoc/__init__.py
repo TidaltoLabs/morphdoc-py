@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tidaltolabs.morphdoc.client import MorphdocClient, PdfRenderClient
+from tidaltolabs.morphdoc.client import MorphdocClient, PdfRenderClient, strip_loopback_assets
 from tidaltolabs.morphdoc.errors import MorphdocError
 from tidaltolabs.morphdoc.models import (
     DEFAULT_MARGINS,
@@ -21,7 +21,7 @@ from tidaltolabs.morphdoc.models import (
     normalize_themes_payload,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "__version__",
@@ -42,4 +42,5 @@ __all__ = [
     "normalize_docx_filename",
     "normalize_pdf_filename",
     "normalize_themes_payload",
+    "strip_loopback_assets",
 ]

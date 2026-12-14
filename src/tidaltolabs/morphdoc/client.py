@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Mapping, Sequence
 from types import TracebackType
 from typing import Any
@@ -22,6 +23,197 @@ from tidaltolabs.morphdoc.models import (
     safe_int,
 )
 
+_LOOPBACK_ASSETS_PREFIX_RE = re.compile(
+    r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/renderer/assets/",
+    re.IGNORECASE,
+)
+_LOOPBACK_ASSETS_SEARCH_RE = re.compile(
+    r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/renderer/assets/",
+    re.IGNORECASE,
+)
+_CSS_FONT_FACE_RE = re.compile(r"@font-face\s*\{[^{}]*\}", re.IGNORECASE)
+_CSS_IMPORT_RE = re.compile(
+    r"@import\s+(?:url\([^()]*\)|\"[^\"]*\"|'[^']*')[^;{}]*;?",
+    re.IGNORECASE,
+)
+_CSS_URL_FUNC_RE = re.compile(r"url\(([^()]*)\)", re.IGNORECASE)
+_LINK_HREF_ATTR_RE = re.compile(
+    r"""(?:^|[\s/])href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
+_INLINE_STYLE_ATTR_RE = re.compile(
+    r"""([\s/]style\s*=\s*)(?:"([^"]*)"|'([^']*)')""",
+    re.IGNORECASE,
+)
+_PROTECTED_CLOSE_RES: dict[str, re.Pattern[str]] = {
+    "script": re.compile(r"</script\s*>", re.IGNORECASE),
+    "pre": re.compile(r"</pre\s*>", re.IGNORECASE),
+    "code": re.compile(r"</code\s*>", re.IGNORECASE),
+    "textarea": re.compile(r"</textarea\s*>", re.IGNORECASE),
+}
+_STYLE_CLOSE_RE = re.compile(r"</style\s*>", re.IGNORECASE)
+_TAG_NAME_RE = re.compile(r"([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>])")
+
+
+def _strip_loopback_from_css(css: str) -> str:
+    """在单段 CSS 上下文中按 `@font-face` -> `@import` -> `url(...)` 顺序线性清洗环回资产。"""
+    if not css or not _LOOPBACK_ASSETS_SEARCH_RE.search(css):
+        return css
+
+    cleaned = _CSS_FONT_FACE_RE.sub(
+        lambda m: "" if _LOOPBACK_ASSETS_SEARCH_RE.search(m.group(0)) else m.group(0),
+        css,
+    )
+    cleaned = _CSS_IMPORT_RE.sub(
+        lambda m: "" if _LOOPBACK_ASSETS_SEARCH_RE.search(m.group(0)) else m.group(0),
+        cleaned,
+    )
+
+    def _replace_url(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if (inner.startswith('"') and inner.endswith('"')) or (
+            inner.startswith("'") and inner.endswith("'")
+        ):
+            inner = inner[1:-1].strip()
+        if _LOOPBACK_ASSETS_PREFIX_RE.match(inner):
+            return "none"
+        return match.group(0)
+
+    return _CSS_URL_FUNC_RE.sub(_replace_url, cleaned)
+
+
+def _should_strip_link_tag(tag_text: str) -> bool:
+    """判断 `<link ...>` 标签的真实 `href` 属性是否指向环回 `/renderer/assets/`。"""
+    for m in _LINK_HREF_ATTR_RE.finditer(tag_text):
+        href = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+        if href and _LOOPBACK_ASSETS_PREFIX_RE.match(href.strip()):
+            return True
+    return False
+
+
+def _clean_tag_inline_style(tag_text: str) -> str:
+    """仅清洗 HTML 标签 `style="..."` / `style='...'` 内联样式属性中的环回资产。"""
+    if "style" not in tag_text.lower() or not _LOOPBACK_ASSETS_SEARCH_RE.search(tag_text):
+        return tag_text
+
+    def _repl(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        if match.group(2) is not None:
+            return f'{prefix}"{_strip_loopback_from_css(match.group(2))}"'
+        val = match.group(3) or ""
+        return f"{prefix}'{_strip_loopback_from_css(val)}'"
+
+    return _INLINE_STYLE_ATTR_RE.sub(_repl, tag_text)
+
+
+def _find_tag_end(html: str, start: int) -> int:
+    """扫描单枚 HTML 标签结束位置 `>`（正确跳过属性引号，线性 O(N)）。"""
+    n = len(html)
+    quote: str | None = None
+    i = start
+    while i < n:
+        ch = html[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        else:
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch == ">":
+                return i
+            elif ch == "<" and i > start:
+                # 遇未闭合标签起始符时提前止损，避免吞噬后续标签
+                return i - 1
+        i += 1
+    return -1
+
+
+def strip_loopback_assets(html: str) -> str:
+    """移除预览 HTML 中指向渲染容器回环地址的 `/renderer/assets/` 样式引用。
+
+    采用线性 HTML 上下文分区扫描：仅清理 `<link>` 外链、`style="..."` 内联样式及
+    `<style>...</style>` 内的 `@font-face`/`@import`/`url(...)` 环回资产，跳过
+    `<script>`/`<pre>`/`<code>`/`<textarea>` 及常规正文文本，彻底杜绝 ReDoS、跨块吞噬与正文误伤。
+    """
+    if not html:
+        return html
+    low = html.lower()
+    if "/renderer/assets/" not in low or (
+        "127.0.0.1" not in low and "localhost" not in low and "[::1]" not in low
+    ):
+        return html
+
+    out: list[str] = []
+    n = len(html)
+    pos = 0
+    while pos < n:
+        lt = html.find("<", pos)
+        if lt == -1:
+            out.append(html[pos:])
+            break
+        if lt > pos:
+            out.append(html[pos:lt])
+
+        if html.startswith("<!--", lt):
+            end_comment = html.find("-->", lt + 4)
+            if end_comment == -1:
+                out.append(html[lt:])
+                break
+            out.append(html[lt : end_comment + 3])
+            pos = end_comment + 3
+            continue
+
+        tag_match = _TAG_NAME_RE.match(html, lt + 1)
+        if tag_match is None:
+            out.append("<")
+            pos = lt + 1
+            continue
+
+        tag_name = tag_match.group(1).lower()
+        tag_end = _find_tag_end(html, tag_match.end())
+        if tag_end == -1:
+            out.append(html[lt:])
+            break
+        # 若 `_find_tag_end` 因遇到下一个 `<` 而退回一位，保留截断前文本直接前进
+        if html[tag_end] != ">":
+            out.append(html[lt : tag_end + 1])
+            pos = tag_end + 1
+            continue
+
+        tag_text = html[lt : tag_end + 1]
+        next_pos = tag_end + 1
+
+        if tag_name in _PROTECTED_CLOSE_RES:
+            close_m = _PROTECTED_CLOSE_RES[tag_name].search(html, next_pos)
+            if close_m is None:
+                out.append(html[lt:])
+                break
+            out.append(html[lt : close_m.end()])
+            pos = close_m.end()
+            continue
+
+        if tag_name == "style":
+            close_m = _STYLE_CLOSE_RE.search(html, next_pos)
+            out.append(_clean_tag_inline_style(tag_text))
+            if close_m is None:
+                out.append(_strip_loopback_from_css(html[next_pos:]))
+                break
+            out.append(_strip_loopback_from_css(html[next_pos : close_m.start()]))
+            out.append(html[close_m.start() : close_m.end()])
+            pos = close_m.end()
+            continue
+
+        if tag_name == "link":
+            if not _should_strip_link_tag(tag_text):
+                out.append(_clean_tag_inline_style(tag_text))
+            pos = next_pos
+            continue
+
+        out.append(_clean_tag_inline_style(tag_text))
+        pos = next_pos
+
+    return "".join(out)
+
 
 class MorphdocClient:
     """对接 `TidaltoLabs/morphdoc-server` v0.5.0+ HTTP API 的异步客户端。"""
@@ -34,6 +226,7 @@ class MorphdocClient:
         http_client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 60.0,
         max_concurrency: int | None = None,
+        strip_loopback_assets: bool = True,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = (api_key or "").strip()
@@ -43,6 +236,7 @@ class MorphdocClient:
         self._sem: asyncio.Semaphore | None = (
             asyncio.Semaphore(max(1, int(max_concurrency))) if max_concurrency is not None else None
         )
+        self._strip_loopback_assets = bool(strip_loopback_assets)
 
     async def __aenter__(self) -> MorphdocClient:
         return self
@@ -239,6 +433,7 @@ class MorphdocClient:
         request: RenderRequest,
         *,
         timeout_seconds: float | None = None,
+        strip_loopback: bool | None = None,
     ) -> PreviewHtmlArtifact:
         """调用 `morphdoc-server` 生成同源独立分页预览 HTML。"""
         resp = await self._request(
@@ -256,8 +451,13 @@ class MorphdocClient:
             raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "报告分页预览响应格式无效", status_code=502)
 
         html = str(data.get("html") or "")
-        if not html:
+        if not html.strip():
             raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "未能生成有效的分页预览 HTML", status_code=502)
+        should_strip = self._strip_loopback_assets if strip_loopback is None else bool(strip_loopback)
+        if should_strip:
+            html = strip_loopback_assets(html)
+            if not html.strip():
+                raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "未能生成有效的分页预览 HTML", status_code=502)
 
         raw_diags = data.get("diagnostics")
         diags = (
