@@ -1,5 +1,13 @@
 # 更新日志（CHANGELOG）
 
+## [0.6.0] - 2026-12-15
+
+### 新增与锁步对齐
+
+- 随 `markdown-kit` 全生态与 `morphdoc-server` 锁步统一升级版本号至 `0.6.0`；
+- 新增 `MermaidRenderRequest`、`EChartsRenderRequest`、`ImageAssetArtifact`、`AssetValidationResult` 数据模型及 `normalize_asset_filename()` 辅助函数；
+- `MorphdocClient` 新增 `render_mermaid()`、`render_echarts()`、`validate_mermaid()` 与 `validate_echarts()` 异步方法，支持超分 PNG/WebP/JPEG/SVG 直出、响应头宽高/倍率提取及 PNG/WebP/JPEG/SVG 二进制魔数强校验。
+
 ## [0.1.1] - 2026-12-14
 
 ### 新增与优化

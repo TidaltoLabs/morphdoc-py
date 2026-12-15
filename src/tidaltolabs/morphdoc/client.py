@@ -12,14 +12,20 @@ import httpx
 
 from tidaltolabs.morphdoc.errors import MorphdocError
 from tidaltolabs.morphdoc.models import (
+    AssetValidationResult,
     DocxArtifact,
+    EChartsRenderRequest,
+    ImageAssetArtifact,
+    MermaidRenderRequest,
     PdfArtifact,
     PreviewHtmlArtifact,
     RenderJobInfo,
     RenderRequest,
+    normalize_asset_filename,
     normalize_docx_filename,
     normalize_pdf_filename,
     normalize_themes_payload,
+    safe_float,
     safe_int,
 )
 
@@ -215,8 +221,33 @@ def strip_loopback_assets(html: str) -> str:
     return "".join(out)
 
 
+def _validate_asset_magic(data: bytes, asset_format: str) -> None:
+    """强校验图表图像产物二进制魔数或 SVG 根标签。"""
+    fmt = asset_format.strip().lower()
+    if not data:
+        raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "图表渲染返回空内容", status_code=502)
+    if fmt == "png":
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "图表产物未通过 PNG 魔数校验", status_code=502)
+        return
+    if fmt == "webp":
+        if len(data) < 12 or not (data.startswith(b"RIFF") and data[8:12] == b"WEBP"):
+            raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "图表产物未通过 WebP 魔数校验", status_code=502)
+        return
+    if fmt == "jpeg":
+        if not data.startswith(b"\xff\xd8\xff"):
+            raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "图表产物未通过 JPEG 魔数校验", status_code=502)
+        return
+    if fmt == "svg":
+        head = data[:1024].decode("utf-8", errors="ignore").lower()
+        if "<svg" not in head:
+            raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "图表产物未包含有效 <svg> 根标签", status_code=502)
+        return
+    raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", f"不支持校验的图表格式：{fmt}", status_code=502)
+
+
 class MorphdocClient:
-    """对接 `TidaltoLabs/morphdoc-server` v0.5.0+ HTTP API 的异步客户端。"""
+    """对接 `TidaltoLabs/morphdoc-server` v0.6.0+ HTTP API 的异步客户端。"""
 
     def __init__(
         self,
@@ -547,6 +578,177 @@ class MorphdocClient:
             theme_id=str(hdrs.get("x-theme-id") or request.theme),
             render_ms=max(0, safe_int(hdrs.get("x-render-ms"), 0)),
         )
+
+    @staticmethod
+    def _parse_asset_response(
+        resp: httpx.Response,
+        *,
+        fallback_format: str,
+        fallback_theme: str,
+        fallback_name: str,
+    ) -> ImageAssetArtifact:
+        hdrs = resp.headers
+        asset_format = str(hdrs.get("x-asset-format") or fallback_format).strip().lower() or "png"
+        data = bytes(resp.content)
+        _validate_asset_magic(data, asset_format)
+        content_type = str(hdrs.get("content-type") or f"image/{asset_format}")
+        layout_used = str(hdrs["x-layout-used"]).strip() if hdrs.get("x-layout-used") else None
+        return ImageAssetArtifact(
+            data=data,
+            asset_format=asset_format,
+            content_type=content_type,
+            file_name=normalize_asset_filename(fallback_name, default_base="chart", target_ext=asset_format),
+            width=max(1, safe_int(hdrs.get("x-image-width"), 1)),
+            height=max(1, safe_int(hdrs.get("x-image-height"), 1)),
+            scale=max(0.1, safe_float(hdrs.get("x-image-scale"), 2.0)),
+            theme_id=str(hdrs.get("x-theme-id") or fallback_theme),
+            render_ms=max(0, safe_int(hdrs.get("x-render-ms"), 0)),
+            blocked_requests=max(0, safe_int(hdrs.get("x-blocked-requests"), 0)),
+            layout_used=layout_used,
+        )
+
+    async def render_mermaid(
+        self,
+        request: MermaidRenderRequest,
+        *,
+        timeout: float | None = None,
+        timeout_seconds: float | None = None,
+    ) -> ImageAssetArtifact:
+        """将 Mermaid 源码渲染为高清超分 PNG/WebP/JPEG 或矢量 SVG 产物。"""
+        eff_timeout = timeout if timeout is not None else timeout_seconds
+        fmt = (request.format or "png").strip().lower()
+        target_name = normalize_asset_filename(request.file_name, default_base="mermaid", target_ext=fmt)
+        payload = request.to_payload()
+        payload["fileName"] = target_name
+        resp = await self._request(
+            "POST",
+            "/api/v1/render/mermaid",
+            json_body=payload,
+            timeout_seconds=eff_timeout,
+        )
+        return self._parse_asset_response(
+            resp,
+            fallback_format=fmt,
+            fallback_theme=request.theme or "aurora-glass",
+            fallback_name=target_name,
+        )
+
+    async def render_echarts(
+        self,
+        request: EChartsRenderRequest,
+        *,
+        timeout: float | None = None,
+        timeout_seconds: float | None = None,
+    ) -> ImageAssetArtifact:
+        """将 ECharts YAML 契约渲染为高清超分 PNG/WebP/JPEG 或矢量 SVG 产物。"""
+        eff_timeout = timeout if timeout is not None else timeout_seconds
+        fmt = (request.format or "png").strip().lower()
+        target_name = normalize_asset_filename(request.file_name, default_base="echarts", target_ext=fmt)
+        payload = request.to_payload()
+        payload["fileName"] = target_name
+        resp = await self._request(
+            "POST",
+            "/api/v1/render/echarts",
+            json_body=payload,
+            timeout_seconds=eff_timeout,
+        )
+        return self._parse_asset_response(
+            resp,
+            fallback_format=fmt,
+            fallback_theme=request.theme or "document",
+            fallback_name=target_name,
+        )
+
+    @staticmethod
+    def _parse_validation_response(resp: httpx.Response) -> AssetValidationResult:
+        try:
+            data = resp.json()
+        except Exception as exc:
+            raise MorphdocError("MORPHDOC_INVALID_RESPONSE", "图表校验响应格式无效", status_code=502) from exc
+        if not isinstance(data, Mapping):
+            raise MorphdocError("MORPHDOC_INVALID_RESPONSE", "图表校验响应格式无效", status_code=502)
+        raw_series = data.get("seriesTypes")
+        series_types = (
+            tuple(str(item) for item in raw_series)
+            if isinstance(raw_series, Sequence) and not isinstance(raw_series, (str, bytes))
+            else ()
+        )
+        raw_geom = data.get("recommendedGeometry")
+        recommended_geometry = dict(raw_geom) if isinstance(raw_geom, Mapping) else None
+        return AssetValidationResult(
+            valid=bool(data.get("valid", False)),
+            theme=str(data["theme"]) if data.get("theme") else None,
+            diagram_type=str(data["diagramType"]) if data.get("diagramType") else None,
+            layout=str(data["layout"]) if data.get("layout") else None,
+            series_types=series_types,
+            recommended_geometry=recommended_geometry,
+            error_code=str(data["code"]) if data.get("code") else None,
+            error=str(data["error"]) if data.get("error") else None,
+        )
+
+    async def validate_mermaid(
+        self,
+        code: str,
+        *,
+        theme: str | None = None,
+        layout: str | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> AssetValidationResult:
+        """零浏览器静态校验 Mermaid 源码、预设与布局策略。"""
+        payload: dict[str, Any] = {"code": code}
+        if theme is not None:
+            payload["theme"] = theme
+        if layout is not None:
+            payload["layout"] = layout
+        resp = await self._request(
+            "POST",
+            "/api/v1/validate/mermaid",
+            json_body=payload,
+            timeout_seconds=timeout_seconds,
+            use_semaphore=False,
+        )
+        return self._parse_validation_response(resp)
+
+    async def validate_echarts(
+        self,
+        yaml: str,
+        *,
+        theme: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        output_width: int | None = None,
+        output_height: int | None = None,
+        scale: float | None = None,
+        padding: int | None = None,
+        auto_expand: bool | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> AssetValidationResult:
+        """零浏览器静态校验 ECharts YAML 契约并计算推荐渲染几何规格。"""
+        payload: dict[str, Any] = {"yaml": yaml}
+        if theme is not None:
+            payload["theme"] = theme
+        if width is not None:
+            payload["width"] = int(width)
+        if height is not None:
+            payload["height"] = int(height)
+        if output_width is not None:
+            payload["outputWidth"] = int(output_width)
+        if output_height is not None:
+            payload["outputHeight"] = int(output_height)
+        if scale is not None:
+            payload["scale"] = float(scale)
+        if padding is not None:
+            payload["padding"] = int(padding)
+        if auto_expand is not None:
+            payload["autoExpand"] = bool(auto_expand)
+        resp = await self._request(
+            "POST",
+            "/api/v1/validate/echarts",
+            json_body=payload,
+            timeout_seconds=timeout_seconds,
+            use_semaphore=False,
+        )
+        return self._parse_validation_response(resp)
 
     @staticmethod
     def _parse_job_info(data: Mapping[str, Any], *, fallback_format: str = "pdf") -> RenderJobInfo:

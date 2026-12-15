@@ -1,6 +1,6 @@
 # morphdoc-py 完整 API 与参数参考
 
-本文档列出 `tidaltolabs-morphdoc==0.1.1` 的全部导出符号（含向后兼容别名 `PdfRenderClient` / `PdfRenderRequest` / `RenderedPdf` / `RenderedPreviewHtml` / `ReportThemeSummary`）、默认值与异常。
+本文档列出 `tidaltolabs-morphdoc==0.6.0` 的全部导出符号（含向后兼容别名 `PdfRenderClient` / `PdfRenderRequest` / `RenderedPdf` / `RenderedPreviewHtml` / `ReportThemeSummary`）、默认值与异常。
 
 ---
 
@@ -20,6 +20,10 @@
 | `render_pdf_artifact(request, *, timeout_seconds=None)` | `request: RenderRequest` | `PdfArtifact` | 渲染 PDF 并校验 `%PDF-` 魔数与提取页数响应头 |
 | `render_pdf(request, *, timeout_seconds=None)` | `request: RenderRequest` | `bytes` | 快捷返回纯 PDF 字节流 |
 | `render_docx_artifact(request, *, timeout_seconds=None)` | `request: RenderRequest` | `DocxArtifact` | 渲染 Word DOCX 并校验 `PK\x03\x04` 魔数 |
+| `render_mermaid(request, *, timeout=None)` | `request: MermaidRenderRequest` | `ImageAssetArtifact` | 将 Mermaid 源码渲染为超分 PNG/WebP/JPEG/SVG 并校验魔数 |
+| `render_echarts(request, *, timeout=None)` | `request: EChartsRenderRequest` | `ImageAssetArtifact` | 将 ECharts YAML 契约渲染为超分 PNG/WebP/JPEG/SVG 并校验魔数 |
+| `validate_mermaid(code, *, theme=None, layout=None)` | `code: str` | `AssetValidationResult` | 零浏览器静态校验 Mermaid 源码、预设与布局 |
+| `validate_echarts(yaml, *, theme=None, ...)` | `yaml: str` | `AssetValidationResult` | 零浏览器静态校验 ECharts YAML 契约并获取推荐几何规格 |
 | `submit_job(request, *, output_format='pdf', timeout_seconds=None)` | `output_format: str = 'pdf'` | `RenderJobInfo` | 提交异步渲染作业 |
 | `get_job(job_id, *, timeout_seconds=10.0)` | `timeout_seconds: float = 10.0` | `RenderJobInfo` | 查询作业进度与状态 |
 | `cancel_job(job_id, *, timeout_seconds=10.0)` | `timeout_seconds: float = 10.0` | `dict[str, Any]` | 取消异步渲染作业 |
@@ -68,6 +72,10 @@
 - `PreviewHtmlArtifact`（`RenderedPreviewHtml`）：`html`, `page_count`, `body_page_count`, `theme_id`, `render_ms`, `blocked_requests`, `diagnostics`
 - `PdfArtifact`（`RenderedPdf`）：`pdf_bytes`, `file_name`, `page_count`, `body_page_count`, `theme_id`, `render_ms`
 - `DocxArtifact`：`docx_bytes`, `file_name`, `theme_id`, `render_ms`
+- `MermaidRenderRequest`：`code`, `theme=None`, `layout=None`, `fit=None`, `format=None`, `preset=None`, `width=None`, `height=None`, `output_width=None`, `output_height=None`, `scale=None`, `padding=None`, `min_width=None`, `background=None`, `quality=None`, `font_family=None`, `font_size=None`, `file_name=None`
+- `EChartsRenderRequest`：`yaml`, `theme=None`, `format=None`, `preset=None`, `width=None`, `height=None`, `output_width=None`, `output_height=None`, `scale=None`, `padding=None`, `background=None`, `quality=None`, `auto_expand=None`, `layout_mode=None`, `file_name=None`
+- `ImageAssetArtifact`：`data`, `asset_format`, `content_type`, `file_name`, `width`, `height`, `scale`, `theme_id`, `render_ms`, `blocked_requests=0`, `layout_used=None`
+- `AssetValidationResult`：`valid`, `theme=None`, `diagram_type=None`, `layout=None`, `series_types=()`, `recommended_geometry=None`, `error_code=None`, `error=None`
 - `RenderJobInfo`：`job_id`, `status`, `output_format`, `theme_id`, `error_message=None`, `download_url=None`
 
 ---

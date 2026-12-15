@@ -1,10 +1,15 @@
-"""MorphDoc 渲染请求与产物强类型数据模型（兼容 morphdoc-server v0.5.0+ HTTP 契约）。"""
+"""MorphDoc 渲染请求与产物强类型数据模型（兼容 morphdoc-server v0.6.0+ HTTP 契约）。"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
+
+AssetFormat = Literal["png", "webp", "jpeg", "svg"]
+MermaidLayoutMode = Literal["auto", "elk", "dagre"]
+MermaidFitMode = Literal["intrinsic", "width", "contain"]
+AssetPresetName = Literal["im-card", "hd", "slide-16x9", "print-300dpi", "uhd-4k"]
 
 DEFAULT_MARGINS: dict[str, str] = {
     "top": "16mm",
@@ -24,6 +29,16 @@ def safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def safe_float(value: Any, default: float = 0.0) -> float:
+    """安全将任意值解析为浮点数，空串或非法值回退默认值。"""
+    try:
+        if value is None or str(value).strip() == "":
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _normalize_export_filename(
     source_file_name: str | None,
     fallback_title: str | None,
@@ -34,7 +49,7 @@ def _normalize_export_filename(
     """将源文件名或标题清洗为无路径穿越字符的安全导出文件名。"""
     raw = (source_file_name or fallback_title or default_base).strip()
     low = raw.lower()
-    for ext in (".md", ".pdf", ".docx"):
+    for ext in (".md", ".yaml", ".yml", ".mmd", ".mermaid", ".png", ".webp", ".jpeg", ".jpg", ".svg", ".pdf", ".docx"):
         if low.endswith(ext):
             raw = raw[: -len(ext)]
             break
@@ -51,6 +66,20 @@ def normalize_pdf_filename(source_file_name: str | None, fallback_title: str | N
 def normalize_docx_filename(source_file_name: str | None, fallback_title: str | None = None) -> str:
     """将源 `.md` 文件名或标题清洗为安全的 `.docx` 下载文件名。"""
     return _normalize_export_filename(source_file_name, fallback_title, target_ext="docx")
+
+
+def normalize_asset_filename(
+    source_file_name: str | None,
+    default_base: str = "chart",
+    target_ext: str = "png",
+) -> str:
+    """将资产文件名清洗为安全下载文件名。"""
+    return _normalize_export_filename(
+        source_file_name,
+        default_base,
+        target_ext=target_ext,
+        default_base=default_base,
+    )
 
 
 @dataclass(frozen=True)
@@ -167,6 +196,154 @@ class RenderJobInfo:
     theme_id: str
     error_message: str | None = None
     download_url: str | None = None
+
+
+@dataclass(frozen=True)
+class MermaidRenderRequest:
+    """Mermaid 源码高清超分图 / 矢量 SVG 直出请求参数。"""
+
+    code: str
+    theme: str | None = None
+    layout: MermaidLayoutMode | None = None
+    fit: MermaidFitMode | None = None
+    format: AssetFormat | None = None
+    preset: AssetPresetName | None = None
+    width: int | None = None
+    height: int | None = None
+    output_width: int | None = None
+    output_height: int | None = None
+    scale: float | None = None
+    padding: int | None = None
+    min_width: int | None = None
+    background: str | None = None
+    quality: int | None = None
+    font_family: str | None = None
+    font_size: str | None = None
+    file_name: str | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        """构造发送给 `/api/v1/render/mermaid` 的请求载荷（省略 None 以触发服务端默认值兜底）。"""
+        payload: dict[str, Any] = {"code": self.code}
+        if self.theme is not None:
+            payload["theme"] = self.theme
+        if self.layout is not None:
+            payload["layout"] = self.layout
+        if self.fit is not None:
+            payload["fit"] = self.fit
+        if self.format is not None:
+            payload["format"] = self.format
+        if self.preset is not None:
+            payload["preset"] = self.preset
+        if self.width is not None:
+            payload["width"] = int(self.width)
+        if self.height is not None:
+            payload["height"] = int(self.height)
+        if self.output_width is not None:
+            payload["outputWidth"] = int(self.output_width)
+        if self.output_height is not None:
+            payload["outputHeight"] = int(self.output_height)
+        if self.scale is not None:
+            payload["scale"] = float(self.scale)
+        if self.padding is not None:
+            payload["padding"] = int(self.padding)
+        if self.min_width is not None:
+            payload["minWidth"] = int(self.min_width)
+        if self.background is not None:
+            payload["background"] = self.background
+        if self.quality is not None:
+            payload["quality"] = int(self.quality)
+        if self.font_family is not None:
+            payload["fontFamily"] = self.font_family
+        if self.font_size is not None:
+            payload["fontSize"] = self.font_size
+        if self.file_name is not None:
+            payload["fileName"] = self.file_name
+        return payload
+
+
+@dataclass(frozen=True)
+class EChartsRenderRequest:
+    """ECharts YAML 契约高清超分图 / 矢量 SVG 直出请求参数。"""
+
+    yaml: str
+    theme: str | None = None
+    format: AssetFormat | None = None
+    preset: AssetPresetName | None = None
+    width: int | None = None
+    height: int | None = None
+    output_width: int | None = None
+    output_height: int | None = None
+    scale: float | None = None
+    padding: int | None = None
+    background: str | None = None
+    quality: int | None = None
+    auto_expand: bool | None = None
+    layout_mode: Literal["card", "expanded"] | None = None
+    file_name: str | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        """构造发送给 `/api/v1/render/echarts` 的请求载荷（省略 None 以触发服务端默认值兜底）。"""
+        payload: dict[str, Any] = {"yaml": self.yaml}
+        if self.theme is not None:
+            payload["theme"] = self.theme
+        if self.format is not None:
+            payload["format"] = self.format
+        if self.preset is not None:
+            payload["preset"] = self.preset
+        if self.width is not None:
+            payload["width"] = int(self.width)
+        if self.height is not None:
+            payload["height"] = int(self.height)
+        if self.output_width is not None:
+            payload["outputWidth"] = int(self.output_width)
+        if self.output_height is not None:
+            payload["outputHeight"] = int(self.output_height)
+        if self.scale is not None:
+            payload["scale"] = float(self.scale)
+        if self.padding is not None:
+            payload["padding"] = int(self.padding)
+        if self.background is not None:
+            payload["background"] = self.background
+        if self.quality is not None:
+            payload["quality"] = int(self.quality)
+        if self.auto_expand is not None:
+            payload["autoExpand"] = bool(self.auto_expand)
+        if self.layout_mode is not None:
+            payload["layoutMode"] = self.layout_mode
+        if self.file_name is not None:
+            payload["fileName"] = self.file_name
+        return payload
+
+
+@dataclass(frozen=True)
+class ImageAssetArtifact:
+    """单图图表资产（PNG/WebP/JPEG/SVG）渲染产物。"""
+
+    data: bytes
+    asset_format: str
+    content_type: str
+    file_name: str
+    width: int
+    height: int
+    scale: float
+    theme_id: str
+    render_ms: int
+    blocked_requests: int = 0
+    layout_used: str | None = None
+
+
+@dataclass(frozen=True)
+class AssetValidationResult:
+    """零浏览器静态校验端点响应模型。"""
+
+    valid: bool
+    theme: str | None = None
+    diagram_type: str | None = None
+    layout: str | None = None
+    series_types: tuple[str, ...] = ()
+    recommended_geometry: Mapping[str, Any] | None = None
+    error_code: str | None = None
+    error: str | None = None
 
 
 def normalize_themes_payload(

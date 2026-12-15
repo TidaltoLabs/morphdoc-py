@@ -6,7 +6,11 @@ from tidaltolabs.morphdoc.client import MorphdocClient, PdfRenderClient, strip_l
 from tidaltolabs.morphdoc.errors import MorphdocError
 from tidaltolabs.morphdoc.models import (
     DEFAULT_MARGINS,
+    AssetValidationResult,
     DocxArtifact,
+    EChartsRenderRequest,
+    ImageAssetArtifact,
+    MermaidRenderRequest,
     PdfArtifact,
     PdfRenderRequest,
     PreviewHtmlArtifact,
@@ -16,17 +20,22 @@ from tidaltolabs.morphdoc.models import (
     RenderRequest,
     ReportThemeSummary,
     ThemeSummary,
+    normalize_asset_filename,
     normalize_docx_filename,
     normalize_pdf_filename,
     normalize_themes_payload,
 )
 
-__version__ = "0.1.1"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
+    "AssetValidationResult",
     "DEFAULT_MARGINS",
     "DocxArtifact",
+    "EChartsRenderRequest",
+    "ImageAssetArtifact",
+    "MermaidRenderRequest",
     "MorphdocClient",
     "MorphdocError",
     "PdfArtifact",
@@ -39,6 +48,7 @@ __all__ = [
     "RenderedPreviewHtml",
     "ReportThemeSummary",
     "ThemeSummary",
+    "normalize_asset_filename",
     "normalize_docx_filename",
     "normalize_pdf_filename",
     "normalize_themes_payload",
