@@ -1,5 +1,12 @@
 # 更新日志（CHANGELOG）
 
+## [0.7.1] - 2026-12-17
+
+- 新增纯函数 `build_render_payload()`，并在 `MorphdocClient` 中增加构造级默认预设（`default_theme` / `locked_theme` / `default_margins` / `default_export_config` / `default_echarts_auto_polish` / `default_mermaid_auto_fallback`）及按事件循环隔离复用的 `loop_isolated_client` 选项；
+- 加固 `loop_isolated_client=True` 多事件循环与多线程生命周期：引入 `threading.RLock()`、主动淘汰已关闭事件循环映射打破循环引用、同步止损释放已关闭循环底层套接字并安全投递活跃跨循环关闭；
+- `get_capabilities(fallback_on_404=...)` 支持 404 回退，新增 `supports_async_jobs()` 异步任务端点探测；
+- 随 `markdown-kit` 全生态锁步统一升版至 `0.7.1`。
+
 ## [0.7.0] - 2026-12-17
 
 - 新增 `deep_merge_config`、请求模型 `RenderRequest.locked_theme`、`parse_theme_summary`、`list_theme_summaries()`、`wait_for_job()`、统一二进制魔数校验 `_validate_binary_magic()` 与增强 HTTP 状态码映射。

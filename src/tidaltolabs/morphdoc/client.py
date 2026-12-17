@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
+import weakref
 from collections.abc import Mapping, Sequence
 from types import TracebackType
 from typing import Any
@@ -22,6 +24,8 @@ from tidaltolabs.morphdoc.models import (
     RenderJobInfo,
     RenderRequest,
     ThemeSummary,
+    build_render_payload,
+    deep_merge_config,
     normalize_asset_filename,
     normalize_docx_filename,
     normalize_pdf_filename,
@@ -281,16 +285,177 @@ class MorphdocClient:
         timeout_seconds: float = 60.0,
         max_concurrency: int | None = None,
         strip_loopback_assets: bool = True,
+        default_theme: str | None = None,
+        locked_theme: str | None = None,
+        default_margins: Mapping[str, str] | None = None,
+        default_export_config: Mapping[str, Any] | None = None,
+        default_echarts_auto_polish: bool | None = None,
+        default_mermaid_auto_fallback: bool | None = None,
+        loop_isolated_client: bool = False,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = (api_key or "").strip()
         self._timeout_seconds = float(timeout_seconds)
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=self._timeout_seconds)
+        self._loop_isolated_client = bool(loop_isolated_client and http_client is None)
+        self._pool_lock = threading.RLock()
+        self._loop_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._client: httpx.AsyncClient | None = (
+            http_client
+            if http_client is not None
+            else (None if self._loop_isolated_client else httpx.AsyncClient(timeout=self._timeout_seconds))
+        )
+        self._max_concurrency = max(1, int(max_concurrency)) if max_concurrency is not None else None
         self._sem: asyncio.Semaphore | None = (
-            asyncio.Semaphore(max(1, int(max_concurrency))) if max_concurrency is not None else None
+            asyncio.Semaphore(self._max_concurrency)
+            if (self._max_concurrency is not None and not self._loop_isolated_client)
+            else None
+        )
+        self._loop_sems: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+            weakref.WeakKeyDictionary()
         )
         self._strip_loopback_assets = bool(strip_loopback_assets)
+        self._default_theme = default_theme
+        self._locked_theme = locked_theme
+        self._default_margins = dict(default_margins) if default_margins is not None else None
+        self._default_export_config = (
+            deep_merge_config(default_export_config, None) if default_export_config is not None else None
+        )
+        self._default_echarts_auto_polish = default_echarts_auto_polish
+        self._default_mermaid_auto_fallback = default_mermaid_auto_fallback
+
+    def _collect_closed_loop_clients_locked(self) -> list[httpx.AsyncClient]:
+        """在持锁状态下清理已关闭事件循环的连接池与信号量映射，打破循环强引用并收集待释放客户端。"""
+        closed_loops = [
+            lp
+            for lp in (set(self._loop_clients.keys()) | set(self._loop_sems.keys()))
+            if lp.is_closed()
+        ]
+        stale_clients: list[httpx.AsyncClient] = []
+        for lp in closed_loops:
+            stale_client = self._loop_clients.pop(lp, None)
+            self._loop_sems.pop(lp, None)
+            if stale_client is not None and not stale_client.is_closed:
+                stale_clients.append(stale_client)
+        return stale_clients
+
+    @staticmethod
+    def _abort_closed_loop_client(client: httpx.AsyncClient) -> None:
+        """同步强制释放绑定于已关闭循环的 `AsyncClient` 底层套接字，避免跨 loop 报错。"""
+        if client.is_closed:
+            return
+        try:
+            transport = getattr(client, "_transport", None)
+            pool = getattr(transport, "_pool", None)
+            conns = getattr(pool, "_connections", None)
+            if isinstance(conns, list):
+                for conn in list(conns):
+                    try:
+                        inner = getattr(conn, "_connection", conn)
+                        ns = getattr(inner, "_network_stream", None)
+                        stream = getattr(ns, "_stream", None)
+                        raw_tr = getattr(stream, "_transport", None)
+                        if raw_tr is not None:
+                            sock = getattr(raw_tr, "get_extra_info", lambda _k: None)("socket")
+                            if sock is not None:
+                                sock.close()
+                    except Exception:
+                        pass
+                conns.clear()
+            client_cls_state = getattr(getattr(client, "_state", None), "__class__", None)
+            closed_state = getattr(client_cls_state, "CLOSED", None)
+            if closed_state is not None:
+                client._state = closed_state
+        except Exception:
+            pass
+
+    @staticmethod
+    async def _safe_aclose_client(client: httpx.AsyncClient) -> None:
+        """在所属活跃循环中安全关闭客户端，屏蔽重复关闭异常。"""
+        if client.is_closed:
+            return
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+    def _schedule_loop_close(
+        self,
+        lp: asyncio.AbstractEventLoop,
+        client: httpx.AsyncClient,
+    ) -> bool:
+        """尝试将另一活跃循环的客户端关闭任务投递回所属事件循环线程执行。"""
+        if client.is_closed or lp.is_closed():
+            return False
+
+        def _enqueue() -> None:
+            if not client.is_closed:
+                lp.create_task(self._safe_aclose_client(client))
+
+        try:
+            lp.call_soon_threadsafe(_enqueue)
+            return True
+        except RuntimeError:
+            return False
+
+    def _resolve_http_client(self) -> httpx.AsyncClient:
+        """获取当前运行上下文可用的 `httpx.AsyncClient`（支持按事件循环隔离复用并主动回收已关闭循环）。"""
+        if not self._loop_isolated_client:
+            assert self._client is not None
+            return self._client
+        stale_clients: list[httpx.AsyncClient] = []
+        with self._pool_lock:
+            if self._loop_clients or self._loop_sems:
+                stale_clients = self._collect_closed_loop_clients_locked()
+            loop = asyncio.get_running_loop()
+            existing = self._loop_clients.get(loop)
+            if existing is None or existing.is_closed:
+                existing = httpx.AsyncClient(timeout=self._timeout_seconds)
+                self._loop_clients[loop] = existing
+        for stale in stale_clients:
+            self._abort_closed_loop_client(stale)
+        return existing
+
+    def _resolve_semaphore(self) -> asyncio.Semaphore | None:
+        """获取当前事件循环可用的并发控制信号量，避免多循环复用触发跨 loop 异常与泄漏。"""
+        if self._max_concurrency is None:
+            return None
+        if not self._loop_isolated_client:
+            return self._sem
+        stale_clients: list[httpx.AsyncClient] = []
+        with self._pool_lock:
+            if self._loop_clients or self._loop_sems:
+                stale_clients = self._collect_closed_loop_clients_locked()
+            loop = asyncio.get_running_loop()
+            sem = self._loop_sems.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(self._max_concurrency)
+                self._loop_sems[loop] = sem
+        for stale in stale_clients:
+            self._abort_closed_loop_client(stale)
+        return sem
+
+    def build_render_payload(
+        self,
+        request: RenderRequest,
+        *,
+        omit_empty_theme: bool = False,
+        default_ext: str = "pdf",
+    ) -> dict[str, Any]:
+        """结合客户端构造级默认预设与单次 `RenderRequest` 生成请求载荷。"""
+        return build_render_payload(
+            request,
+            default_theme=self._default_theme,
+            locked_theme=self._locked_theme,
+            default_margins=self._default_margins,
+            default_export_config=self._default_export_config,
+            default_echarts_auto_polish=self._default_echarts_auto_polish,
+            default_mermaid_auto_fallback=self._default_mermaid_auto_fallback,
+            omit_empty_theme=omit_empty_theme,
+            default_ext=default_ext,
+        )
 
     async def __aenter__(self) -> MorphdocClient:
         return self
@@ -403,7 +568,8 @@ class MorphdocClient:
         eff_timeout = float(timeout_seconds if timeout_seconds is not None else self._timeout_seconds)
 
         async def _send() -> httpx.Response:
-            return await self._client.request(
+            http_client = self._resolve_http_client()
+            return await http_client.request(
                 method,
                 url,
                 json=json_body,
@@ -412,8 +578,9 @@ class MorphdocClient:
             )
 
         try:
-            if use_semaphore and self._sem is not None:
-                async with self._sem:
+            sem = self._resolve_semaphore()
+            if use_semaphore and sem is not None:
+                async with sem:
                     resp = await _send()
             else:
                 resp = await _send()
@@ -439,7 +606,8 @@ class MorphdocClient:
     async def health_check(self) -> bool:
         """检查 MorphDoc 服务是否健康就绪（GET /health/ready）。"""
         try:
-            resp = await self._client.get(
+            http_client = self._resolve_http_client()
+            resp = await http_client.get(
                 f"{self._base_url}/health/ready",
                 headers=self._headers(),
                 timeout=5.0,
@@ -448,14 +616,29 @@ class MorphdocClient:
         except httpx.HTTPError:
             return False
 
-    async def get_capabilities(self, *, timeout_seconds: float = 5.0) -> dict[str, Any]:
+    async def get_capabilities(
+        self,
+        *,
+        timeout_seconds: float = 5.0,
+        fallback_on_404: bool = False,
+    ) -> dict[str, Any]:
         """读取服务端支持格式、并发限制与默认导出配置（GET /api/v1/capabilities）。"""
-        resp = await self._request(
-            "GET",
-            "/api/v1/capabilities",
-            timeout_seconds=timeout_seconds,
-            use_semaphore=False,
-        )
+        try:
+            resp = await self._request(
+                "GET",
+                "/api/v1/capabilities",
+                timeout_seconds=timeout_seconds,
+                use_semaphore=False,
+            )
+        except MorphdocError as exc:
+            if fallback_on_404 and exc.status_code == 404:
+                return {
+                    "service": "morphdoc-server",
+                    "formats": ["pdf"],
+                    "asyncJobs": False,
+                    "fallback": True,
+                }
+            raise
         try:
             data = resp.json()
         except Exception as exc:
@@ -468,6 +651,23 @@ class MorphdocClient:
             raise MorphdocError("MORPHDOC_INVALID_RESPONSE", "MorphDoc 能力声明响应格式无效", status_code=502)
         return dict(data)
 
+    async def supports_async_jobs(self, *, timeout_seconds: float = 5.0) -> bool:
+        """探测服务端是否支持 `/api/v1/jobs` 异步任务端点（404 兼容回退为 `False`）。"""
+        caps = await self.get_capabilities(timeout_seconds=timeout_seconds, fallback_on_404=True)
+        async_jobs = caps.get("asyncJobs")
+        if isinstance(async_jobs, bool):
+            return async_jobs
+        if isinstance(async_jobs, Mapping):
+            return bool(async_jobs.get("enabled", True))
+        if isinstance(caps.get("jobs"), bool):
+            return bool(caps["jobs"])
+        if isinstance(caps.get("jobs"), Mapping):
+            return bool(caps["jobs"].get("enabled", True))
+        features = caps.get("features")
+        if isinstance(features, Sequence) and not isinstance(features, (str, bytes)):
+            return "asyncJobs" in features or "jobs" in features
+        return False
+
     async def list_themes(
         self,
         *,
@@ -477,7 +677,8 @@ class MorphdocClient:
     ) -> list[dict[str, Any]]:
         """获取可用排版主题列表（支持白名单排序过滤、边距归一化与静态兜底）。"""
         try:
-            resp = await self._client.get(
+            http_client = self._resolve_http_client()
+            resp = await http_client.get(
                 f"{self._base_url}/api/v1/themes",
                 headers=self._headers(),
                 timeout=timeout_seconds,
@@ -521,10 +722,11 @@ class MorphdocClient:
         strip_loopback: bool | None = None,
     ) -> PreviewHtmlArtifact:
         """调用 `morphdoc-server` 生成同源独立分页预览 HTML。"""
+        payload = self.build_render_payload(request)
         resp = await self._request(
             "POST",
             "/api/v1/render/preview-html",
-            json_body=request.to_payload(),
+            json_body=payload,
             timeout_seconds=timeout_seconds,
         )
         try:
@@ -550,11 +752,12 @@ class MorphdocClient:
             if isinstance(raw_diags, Sequence) and not isinstance(raw_diags, (str, bytes))
             else ()
         )
+        fallback_theme = str(payload.get("theme") or "formal-report")
         return PreviewHtmlArtifact(
             html=html,
             page_count=max(1, safe_int(data.get("pageCount"), 1)),
             body_page_count=max(1, safe_int(data.get("bodyPageCount") or data.get("pageCount"), 1)),
-            theme_id=str(data.get("themeId") or request.theme),
+            theme_id=str(data.get("themeId") or fallback_theme),
             render_ms=max(0, safe_int(data.get("renderMs"), 0)),
             blocked_requests=max(0, safe_int(data.get("blockedRequests"), 0)),
             diagnostics=diags,
@@ -568,7 +771,7 @@ class MorphdocClient:
     ) -> PdfArtifact:
         """生成可搜索矢量 PDF 并强校验 `%PDF-` 魔数与页数响应头。"""
         target_name = normalize_pdf_filename(request.file_name or request.title, request.title)
-        payload = request.to_payload(default_ext="pdf")
+        payload = self.build_render_payload(request, default_ext="pdf")
         payload["fileName"] = target_name
         resp = await self._request(
             "POST",
@@ -581,12 +784,13 @@ class MorphdocClient:
         _validate_binary_magic(pdf_bytes, "pdf")
 
         hdrs = resp.headers
+        fallback_theme = str(payload.get("theme") or "formal-report")
         return PdfArtifact(
             pdf_bytes=pdf_bytes,
             file_name=target_name,
             page_count=max(1, safe_int(hdrs.get("x-page-count"), 1)),
             body_page_count=max(1, safe_int(hdrs.get("x-body-page-count") or hdrs.get("x-page-count"), 1)),
-            theme_id=str(hdrs.get("x-theme-id") or request.theme),
+            theme_id=str(hdrs.get("x-theme-id") or fallback_theme),
             render_ms=max(0, safe_int(hdrs.get("x-render-ms"), 0)),
         )
 
@@ -603,7 +807,7 @@ class MorphdocClient:
     ) -> DocxArtifact:
         """将 Markdown 正文渲染为 DOCX 二进制文件并校验 ZIP/OOXML 魔数。"""
         target_name = normalize_docx_filename(request.file_name or request.title, request.title)
-        payload = request.to_payload(default_ext="docx")
+        payload = self.build_render_payload(request, default_ext="docx")
         payload["fileName"] = target_name
         resp = await self._request(
             "POST",
@@ -616,10 +820,11 @@ class MorphdocClient:
         _validate_binary_magic(docx_bytes, "docx")
 
         hdrs = resp.headers
+        fallback_theme = str(payload.get("theme") or "formal-report")
         return DocxArtifact(
             docx_bytes=docx_bytes,
             file_name=target_name,
-            theme_id=str(hdrs.get("x-theme-id") or request.theme),
+            theme_id=str(hdrs.get("x-theme-id") or fallback_theme),
             render_ms=max(0, safe_int(hdrs.get("x-render-ms"), 0)),
         )
 
@@ -820,7 +1025,7 @@ class MorphdocClient:
     ) -> RenderJobInfo:
         """提交异步渲染任务（POST /api/v1/jobs）。"""
         fmt = output_format.strip().lower() or "pdf"
-        payload = request.to_payload(default_ext="docx" if fmt == "docx" else "pdf")
+        payload = self.build_render_payload(request, default_ext="docx" if fmt == "docx" else "pdf")
         payload["format"] = fmt
         resp = await self._request(
             "POST",
@@ -917,9 +1122,30 @@ class MorphdocClient:
         return raw
 
     async def aclose(self) -> None:
-        """释放自持的异步 HTTP 连接池。"""
-        if self._owns_client:
-            await self._client.aclose()
+        """释放自持的异步 HTTP 连接池（当前循环异步关闭、已关闭循环同步止损释放、其他活跃循环投递回原线程关闭）。"""
+        if self._owns_client and self._client is not None:
+            await self._safe_aclose_client(self._client)
+        if self._loop_isolated_client:
+            running_loop = asyncio.get_running_loop()
+            current_client: httpx.AsyncClient | None = None
+            stale_closed: list[httpx.AsyncClient] = []
+            other_active: list[tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = []
+            with self._pool_lock:
+                current_client = self._loop_clients.pop(running_loop, None)
+                self._loop_sems.pop(running_loop, None)
+                stale_closed = self._collect_closed_loop_clients_locked()
+                for lp in list(self._loop_clients.keys()):
+                    other_client = self._loop_clients.pop(lp, None)
+                    self._loop_sems.pop(lp, None)
+                    if other_client is not None and not other_client.is_closed:
+                        other_active.append((lp, other_client))
+            if current_client is not None:
+                await self._safe_aclose_client(current_client)
+            for stale in stale_closed:
+                self._abort_closed_loop_client(stale)
+            for lp, other_client in other_active:
+                if not self._schedule_loop_close(lp, other_client):
+                    self._abort_closed_loop_client(other_client)
 
 
 # 向后兼容别名

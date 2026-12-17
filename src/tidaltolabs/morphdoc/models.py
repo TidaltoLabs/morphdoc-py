@@ -110,7 +110,7 @@ class RenderRequest:
 
     markdown: str
     title: str = "专项报告"
-    theme: str = "formal-report"
+    theme: str | None = None
     page_size: str = "A4"
     header_text: str = ""
     footer_text: str = ""
@@ -126,44 +126,105 @@ class RenderRequest:
     extra_css: str | None = None
     locked_theme: str | None = None
 
-    def to_payload(self, *, omit_empty_theme: bool = False, default_ext: str = "pdf") -> dict[str, Any]:
+    def to_payload(
+        self,
+        *,
+        omit_empty_theme: bool = False,
+        default_ext: str = "pdf",
+    ) -> dict[str, Any]:
         """构造发送给 `morphdoc-server` 的标准 CamelCase 请求载荷。"""
-        payload: dict[str, Any] = {
-            "markdown": self.markdown,
-            "paperSize": self.paper_size or self.page_size or "A4",
-        }
-        locked = (self.locked_theme or "").strip()
-        clean_theme = (self.theme or "").strip()
-        if locked:
-            payload["theme"] = locked
-            payload["lockedTheme"] = locked
-        elif clean_theme or not omit_empty_theme:
-            payload["theme"] = clean_theme or "formal-report"
-        if self.orientation:
-            payload["orientation"] = self.orientation
-        if self.margins is not None:
-            payload["margins"] = {str(k): str(v) for k, v in self.margins.items()}
-        if self.include_cover is not None:
-            payload["includeCover"] = bool(self.include_cover)
-        if self.scale is not None:
-            payload["scale"] = float(self.scale)
-        if self.file_name:
-            payload["fileName"] = self.file_name
-        elif self.title:
-            payload["fileName"] = _normalize_export_filename(self.title, self.title, target_ext=default_ext)
-        if self.export_config is not None:
-            payload["exportConfig"] = deep_merge_config(self.export_config, None)
-        if self.echarts_auto_polish is not None:
-            payload["echartsAutoPolish"] = bool(self.echarts_auto_polish)
-        if self.mermaid_auto_fallback is not None:
-            payload["mermaidAutoFallback"] = bool(self.mermaid_auto_fallback)
-        if self.extra_css:
-            payload["extraCss"] = self.extra_css
-        if self.header_text:
-            payload["headerText"] = self.header_text
-        if self.footer_text:
-            payload["footerText"] = self.footer_text
-        return payload
+        return build_render_payload(
+            self,
+            omit_empty_theme=omit_empty_theme,
+            default_ext=default_ext,
+        )
+
+
+def build_render_payload(
+    request: RenderRequest,
+    *,
+    default_theme: str | None = None,
+    locked_theme: str | None = None,
+    default_margins: Mapping[str, str] | None = None,
+    default_export_config: Mapping[str, Any] | None = None,
+    default_echarts_auto_polish: bool | None = None,
+    default_mermaid_auto_fallback: bool | None = None,
+    omit_empty_theme: bool = False,
+    default_ext: str = "pdf",
+) -> dict[str, Any]:
+    """无客户端实例化依赖地组装 `morphdoc-server` CamelCase 请求载荷。
+
+    主题优先级：`locked_theme`（参数优先于请求内字段） > 显式 `request.theme` > `default_theme` > `"formal-report"`。
+    """
+    payload: dict[str, Any] = {
+        "markdown": request.markdown,
+        "paperSize": request.paper_size or request.page_size or "A4",
+    }
+
+    locked = (locked_theme or "").strip() or (request.locked_theme or "").strip()
+    clean_req_theme = (request.theme or "").strip()
+    clean_default_theme = (default_theme or "").strip()
+    explicit_blank_theme = request.theme is not None and not clean_req_theme
+
+    if locked:
+        payload["theme"] = locked
+        payload["lockedTheme"] = locked
+    elif clean_req_theme:
+        payload["theme"] = clean_req_theme
+    elif explicit_blank_theme and omit_empty_theme:
+        pass
+    elif clean_default_theme:
+        payload["theme"] = clean_default_theme
+    elif not omit_empty_theme:
+        payload["theme"] = "formal-report"
+
+    if request.orientation:
+        payload["orientation"] = request.orientation
+
+    effective_margins = request.margins if request.margins is not None else default_margins
+    if effective_margins is not None:
+        payload["margins"] = {str(k): str(v) for k, v in effective_margins.items()}
+
+    if request.include_cover is not None:
+        payload["includeCover"] = bool(request.include_cover)
+    if request.scale is not None:
+        payload["scale"] = float(request.scale)
+
+    if request.file_name:
+        payload["fileName"] = request.file_name
+    elif request.title:
+        payload["fileName"] = _normalize_export_filename(
+            request.file_name or request.title,
+            request.title,
+            target_ext=default_ext,
+        )
+
+    if default_export_config is not None or request.export_config is not None:
+        payload["exportConfig"] = deep_merge_config(default_export_config, request.export_config)
+
+    effective_polish = (
+        request.echarts_auto_polish
+        if request.echarts_auto_polish is not None
+        else default_echarts_auto_polish
+    )
+    if effective_polish is not None:
+        payload["echartsAutoPolish"] = bool(effective_polish)
+
+    effective_fallback = (
+        request.mermaid_auto_fallback
+        if request.mermaid_auto_fallback is not None
+        else default_mermaid_auto_fallback
+    )
+    if effective_fallback is not None:
+        payload["mermaidAutoFallback"] = bool(effective_fallback)
+
+    if request.extra_css:
+        payload["extraCss"] = request.extra_css
+    if request.header_text:
+        payload["headerText"] = request.header_text
+    if request.footer_text:
+        payload["footerText"] = request.footer_text
+    return payload
 
 
 @dataclass(frozen=True)
