@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import httpx
 import pytest
@@ -343,3 +344,47 @@ def test_loop_isolated_keepalive_no_leak_across_loops_and_threads() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_http_limits_and_verify_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证单客户端与 loop_isolated_client=True 模式下均透传 http_limits 与 verify。"""
+    import ssl
+
+    captured: list[dict[str, Any]] = []
+    real_async_client = httpx.AsyncClient
+
+    def _capture_client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        captured.append(dict(kwargs))
+        kwargs["transport"] = httpx.MockTransport(lambda _r: httpx.Response(200, json={"service": "morphdoc-server"}))
+        kwargs.pop("verify", None)
+        return real_async_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "AsyncClient", _capture_client)
+    limits = httpx.Limits(max_connections=16, max_keepalive_connections=8)
+    ssl_ctx = ssl.create_default_context()
+
+    cli_single = MorphdocClient(
+        "https://morphdoc.local",
+        timeout_seconds=12.5,
+        http_limits=limits,
+        verify=False,
+    )
+    assert captured[0]["timeout"] == 12.5
+    assert captured[0]["limits"] == limits
+    assert captured[0]["verify"] is False
+    asyncio.run(cli_single.aclose())
+
+    cli_iso = MorphdocClient(
+        "https://morphdoc.local",
+        loop_isolated_client=True,
+        http_limits=limits,
+        verify=ssl_ctx,
+    )
+
+    async def _use_iso() -> None:
+        _ = cli_iso._resolve_http_client()
+        await cli_iso.aclose()
+
+    asyncio.run(_use_iso())
+    assert captured[1]["limits"] == limits
+    assert captured[1]["verify"] is ssl_ctx

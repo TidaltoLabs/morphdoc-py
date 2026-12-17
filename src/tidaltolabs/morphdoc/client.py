@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import ssl
 import threading
 import weakref
 from collections.abc import Mapping, Sequence
@@ -292,10 +293,14 @@ class MorphdocClient:
         default_echarts_auto_polish: bool | None = None,
         default_mermaid_auto_fallback: bool | None = None,
         loop_isolated_client: bool = False,
+        http_limits: httpx.Limits | None = None,
+        verify: bool | str | ssl.SSLContext = True,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = (api_key or "").strip()
         self._timeout_seconds = float(timeout_seconds)
+        self._http_limits = http_limits
+        self._verify: bool | str | ssl.SSLContext = verify
         self._owns_client = http_client is None
         self._loop_isolated_client = bool(loop_isolated_client and http_client is None)
         self._pool_lock = threading.RLock()
@@ -305,7 +310,7 @@ class MorphdocClient:
         self._client: httpx.AsyncClient | None = (
             http_client
             if http_client is not None
-            else (None if self._loop_isolated_client else httpx.AsyncClient(timeout=self._timeout_seconds))
+            else (None if self._loop_isolated_client else self._build_http_client())
         )
         self._max_concurrency = max(1, int(max_concurrency)) if max_concurrency is not None else None
         self._sem: asyncio.Semaphore | None = (
@@ -400,6 +405,16 @@ class MorphdocClient:
         except RuntimeError:
             return False
 
+    def _build_http_client(self) -> httpx.AsyncClient:
+        """按客户端统一超时、连接池上限与 TLS 校验参数构造异步 HTTP 客户端。"""
+        kwargs: dict[str, Any] = {
+            "timeout": self._timeout_seconds,
+            "verify": self._verify,
+        }
+        if self._http_limits is not None:
+            kwargs["limits"] = self._http_limits
+        return httpx.AsyncClient(**kwargs)
+
     def _resolve_http_client(self) -> httpx.AsyncClient:
         """获取当前运行上下文可用的 `httpx.AsyncClient`（支持按事件循环隔离复用并主动回收已关闭循环）。"""
         if not self._loop_isolated_client:
@@ -412,7 +427,7 @@ class MorphdocClient:
             loop = asyncio.get_running_loop()
             existing = self._loop_clients.get(loop)
             if existing is None or existing.is_closed:
-                existing = httpx.AsyncClient(timeout=self._timeout_seconds)
+                existing = self._build_http_client()
                 self._loop_clients[loop] = existing
         for stale in stale_clients:
             self._abort_closed_loop_client(stale)
