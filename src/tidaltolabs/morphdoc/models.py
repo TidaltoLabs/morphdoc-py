@@ -82,6 +82,28 @@ def normalize_asset_filename(
     )
 
 
+def deep_merge_config(
+    base: Mapping[str, Any] | None,
+    override: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """递归深合并嵌套配置字典（不修改入参，标量与列表由 override 覆盖）。"""
+    merged: dict[str, Any] = {}
+    if base is not None:
+        for k, v in base.items():
+            merged[str(k)] = deep_merge_config(v, None) if isinstance(v, Mapping) else v
+    if override is not None:
+        for k, v in override.items():
+            key = str(k)
+            prev = merged.get(key)
+            if isinstance(prev, Mapping) and isinstance(v, Mapping):
+                merged[key] = deep_merge_config(prev, v)
+            elif isinstance(v, Mapping):
+                merged[key] = deep_merge_config(v, None)
+            else:
+                merged[key] = v
+    return merged
+
+
 @dataclass(frozen=True)
 class RenderRequest:
     """同源分页 HTML / PDF / DOCX 渲染请求参数。"""
@@ -102,6 +124,7 @@ class RenderRequest:
     echarts_auto_polish: bool | None = None
     mermaid_auto_fallback: bool | None = None
     extra_css: str | None = None
+    locked_theme: str | None = None
 
     def to_payload(self, *, omit_empty_theme: bool = False, default_ext: str = "pdf") -> dict[str, Any]:
         """构造发送给 `morphdoc-server` 的标准 CamelCase 请求载荷。"""
@@ -109,8 +132,12 @@ class RenderRequest:
             "markdown": self.markdown,
             "paperSize": self.paper_size or self.page_size or "A4",
         }
+        locked = (self.locked_theme or "").strip()
         clean_theme = (self.theme or "").strip()
-        if clean_theme or not omit_empty_theme:
+        if locked:
+            payload["theme"] = locked
+            payload["lockedTheme"] = locked
+        elif clean_theme or not omit_empty_theme:
             payload["theme"] = clean_theme or "formal-report"
         if self.orientation:
             payload["orientation"] = self.orientation
@@ -125,7 +152,7 @@ class RenderRequest:
         elif self.title:
             payload["fileName"] = _normalize_export_filename(self.title, self.title, target_ext=default_ext)
         if self.export_config is not None:
-            payload["exportConfig"] = dict(self.export_config)
+            payload["exportConfig"] = deep_merge_config(self.export_config, None)
         if self.echarts_auto_polish is not None:
             payload["echartsAutoPolish"] = bool(self.echarts_auto_polish)
         if self.mermaid_auto_fallback is not None:
@@ -149,6 +176,29 @@ class ThemeSummary:
     compatible_profiles: tuple[str, ...] = ()
     default_margins: Mapping[str, str] | None = None
     default_cover: bool = False
+    locked: bool = False
+
+
+def parse_theme_summary(raw: Mapping[str, Any]) -> ThemeSummary:
+    """将归一化后的主题字典转换为强类型 `ThemeSummary` 对象。"""
+    tid = str(raw.get("id") or "").strip()
+    profiles_raw = raw.get("compatibleProfiles")
+    profiles = (
+        tuple(str(p) for p in profiles_raw)
+        if isinstance(profiles_raw, Sequence) and not isinstance(profiles_raw, (str, bytes))
+        else ()
+    )
+    raw_margins = raw.get("defaultMargins")
+    margins = {str(k): str(v) for k, v in raw_margins.items()} if isinstance(raw_margins, Mapping) else None
+    return ThemeSummary(
+        id=tid,
+        name=str(raw.get("name") or tid),
+        description=str(raw.get("description") or ""),
+        compatible_profiles=profiles,
+        default_margins=margins,
+        default_cover=bool(raw.get("defaultCover", False)),
+        locked=bool(raw.get("locked", False)),
+    )
 
 
 @dataclass(frozen=True)

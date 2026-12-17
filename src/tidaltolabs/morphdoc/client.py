@@ -21,10 +21,12 @@ from tidaltolabs.morphdoc.models import (
     PreviewHtmlArtifact,
     RenderJobInfo,
     RenderRequest,
+    ThemeSummary,
     normalize_asset_filename,
     normalize_docx_filename,
     normalize_pdf_filename,
     normalize_themes_payload,
+    parse_theme_summary,
     safe_float,
     safe_int,
 )
@@ -221,11 +223,27 @@ def strip_loopback_assets(html: str) -> str:
     return "".join(out)
 
 
-def _validate_asset_magic(data: bytes, asset_format: str) -> None:
-    """强校验图表图像产物二进制魔数或 SVG 根标签。"""
-    fmt = asset_format.strip().lower()
+def _validate_binary_magic(data: bytes, target_format: str) -> None:
+    """强校验文档或图表产物二进制魔数（PDF / DOCX ZIP / PNG / WebP / JPEG / SVG）。"""
+    fmt = target_format.strip().lower()
     if not data:
-        raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "图表渲染返回空内容", status_code=502)
+        raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", f"{fmt.upper()} 渲染返回空内容", status_code=502)
+    if fmt == "pdf":
+        if not data.startswith(b"%PDF-"):
+            raise MorphdocError(
+                "MORPHDOC_INVALID_ARTIFACT",
+                "PDF 渲染容器未返回有效 `%PDF-` 文件流",
+                status_code=502,
+            )
+        return
+    if fmt == "docx":
+        if not data.startswith(b"PK\x03\x04"):
+            raise MorphdocError(
+                "MORPHDOC_INVALID_ARTIFACT",
+                "DOCX 渲染容器未返回有效的 OOXML ZIP 文件流",
+                status_code=502,
+            )
+        return
     if fmt == "png":
         if not data.startswith(b"\x89PNG\r\n\x1a\n"):
             raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "图表产物未通过 PNG 魔数校验", status_code=502)
@@ -234,7 +252,7 @@ def _validate_asset_magic(data: bytes, asset_format: str) -> None:
         if len(data) < 12 or not (data.startswith(b"RIFF") and data[8:12] == b"WEBP"):
             raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "图表产物未通过 WebP 魔数校验", status_code=502)
         return
-    if fmt == "jpeg":
+    if fmt in ("jpeg", "jpg"):
         if not data.startswith(b"\xff\xd8\xff"):
             raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "图表产物未通过 JPEG 魔数校验", status_code=502)
         return
@@ -243,7 +261,12 @@ def _validate_asset_magic(data: bytes, asset_format: str) -> None:
         if "<svg" not in head:
             raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", "图表产物未包含有效 <svg> 根标签", status_code=502)
         return
-    raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", f"不支持校验的图表格式：{fmt}", status_code=502)
+    raise MorphdocError("MORPHDOC_INVALID_ARTIFACT", f"不支持校验的产物格式：{fmt}", status_code=502)
+
+
+def _validate_asset_magic(data: bytes, asset_format: str) -> None:
+    """强校验图表图像产物二进制魔数或 SVG 根标签（兼容旧签名）。"""
+    _validate_binary_magic(data, asset_format)
 
 
 class MorphdocClient:
@@ -290,64 +313,80 @@ class MorphdocClient:
         }
 
     @staticmethod
-    def _extract_error_message(resp: httpx.Response, default_msg: str) -> str:
+    def _extract_error_detail(resp: httpx.Response, default_msg: str) -> tuple[str | None, str]:
         try:
             data = resp.json()
-            if isinstance(data, Mapping) and data.get("message"):
-                return str(data["message"])
+            if isinstance(data, Mapping):
+                raw_code = data.get("code") or data.get("errorCode")
+                code_str = str(raw_code).strip() if raw_code else None
+                msg = str(data["message"]) if data.get("message") else default_msg
+                return code_str, msg
         except Exception:
             pass
-        return default_msg
+        return None, default_msg
+
+    @staticmethod
+    def _extract_error_message(resp: httpx.Response, default_msg: str) -> str:
+        _, msg = MorphdocClient._extract_error_detail(resp, default_msg)
+        return msg
 
     @classmethod
     def _map_upstream_error(cls, resp: httpx.Response) -> MorphdocError:
         st = int(resp.status_code)
+        upstream_code, msg = cls._extract_error_detail(resp, f"MorphDoc 服务返回异常状态 HTTP {st}")
         if st in (400, 422):
             return MorphdocError(
-                "MORPHDOC_INVALID_PARAMS",
-                cls._extract_error_message(resp, "报告排版参数非法"),
+                upstream_code or "MORPHDOC_INVALID_PARAMS",
+                msg if upstream_code or msg != f"MorphDoc 服务返回异常状态 HTTP {st}" else "报告排版参数非法",
                 status_code=400,
                 retryable=False,
             )
         if st == 401:
             return MorphdocError(
-                "MORPHDOC_UNAUTHORIZED",
-                cls._extract_error_message(resp, "MorphDoc 服务鉴权失败"),
+                upstream_code or "MORPHDOC_UNAUTHORIZED",
+                msg if msg != f"MorphDoc 服务返回异常状态 HTTP {st}" else "MorphDoc 服务鉴权失败",
                 status_code=401,
+                retryable=False,
+            )
+        if st == 403:
+            return MorphdocError(
+                upstream_code or "MORPHDOC_FORBIDDEN",
+                msg if msg != f"MorphDoc 服务返回异常状态 HTTP {st}" else "当前凭证无权限访问 MorphDoc 资源",
+                status_code=403,
                 retryable=False,
             )
         if st == 404:
             return MorphdocError(
-                "MORPHDOC_NOT_FOUND",
-                cls._extract_error_message(resp, "请求的 MorphDoc 资源或任务不存在"),
+                upstream_code or "MORPHDOC_NOT_FOUND",
+                msg if msg != f"MorphDoc 服务返回异常状态 HTTP {st}" else "请求的 MorphDoc 资源或任务不存在",
                 status_code=404,
                 retryable=False,
             )
+        if st in (408, 504):
+            return MorphdocError(
+                upstream_code or "MORPHDOC_RENDER_TIMEOUT",
+                "报告分页渲染超时，请适当缩减篇幅或稍后重试",
+                status_code=st,
+                retryable=True,
+            )
         if st == 413:
             return MorphdocError(
-                "MORPHDOC_PAYLOAD_TOO_LARGE",
+                upstream_code or "MORPHDOC_PAYLOAD_TOO_LARGE",
                 "报告 Markdown 正文体积过大，无法执行渲染",
                 status_code=413,
                 retryable=False,
             )
         if st == 429:
             return MorphdocError(
-                "MORPHDOC_QUEUE_FULL",
+                upstream_code or "MORPHDOC_QUEUE_FULL",
                 "MorphDoc 渲染服务当前排队较满，请稍后再试",
                 status_code=429,
                 retryable=True,
             )
-        if st == 504:
-            return MorphdocError(
-                "MORPHDOC_RENDER_TIMEOUT",
-                "报告分页渲染超时，请适当缩减篇幅或稍后重试",
-                status_code=504,
-                retryable=True,
-            )
         return MorphdocError(
-            "MORPHDOC_RENDER_FAILED",
-            cls._extract_error_message(resp, f"MorphDoc 服务返回异常状态 HTTP {st}"),
-            status_code=502,
+            upstream_code or "MORPHDOC_RENDER_FAILED",
+            msg,
+            status_code=st if 500 <= st < 600 else 502,
             retryable=st >= 500,
         )
 
@@ -459,6 +498,21 @@ class MorphdocClient:
             return [dict(item) for item in fallback_themes]
         return []
 
+    async def list_theme_summaries(
+        self,
+        *,
+        allowed_theme_ids: Sequence[str] | None = None,
+        fallback_themes: Sequence[Mapping[str, Any]] | None = None,
+        timeout_seconds: float = 5.0,
+    ) -> list[ThemeSummary]:
+        """获取强类型 `ThemeSummary` 列表（委托 `list_themes` 解析与兜底）。"""
+        raw_list = await self.list_themes(
+            allowed_theme_ids=allowed_theme_ids,
+            fallback_themes=fallback_themes,
+            timeout_seconds=timeout_seconds,
+        )
+        return [parse_theme_summary(item) for item in raw_list if item.get("id")]
+
     async def render_preview_html(
         self,
         request: RenderRequest,
@@ -524,12 +578,7 @@ class MorphdocClient:
         )
 
         pdf_bytes = bytes(resp.content)
-        if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
-            raise MorphdocError(
-                "MORPHDOC_INVALID_ARTIFACT",
-                "PDF 渲染容器未返回有效 `%PDF-` 文件流",
-                status_code=502,
-            )
+        _validate_binary_magic(pdf_bytes, "pdf")
 
         hdrs = resp.headers
         return PdfArtifact(
@@ -564,12 +613,7 @@ class MorphdocClient:
         )
 
         docx_bytes = bytes(resp.content)
-        if not docx_bytes or not docx_bytes.startswith(b"PK\x03\x04"):
-            raise MorphdocError(
-                "MORPHDOC_INVALID_ARTIFACT",
-                "DOCX 渲染容器未返回有效的 OOXML ZIP 文件流",
-                status_code=502,
-            )
+        _validate_binary_magic(docx_bytes, "docx")
 
         hdrs = resp.headers
         return DocxArtifact(
@@ -814,14 +858,50 @@ class MorphdocClient:
         data = resp.json() if resp.content else {}
         return dict(data) if isinstance(data, Mapping) else {}
 
+    async def wait_for_job(
+        self,
+        job_id: str,
+        *,
+        poll_interval_seconds: float = 0.5,
+        timeout_seconds: float = 120.0,
+        raise_on_failure: bool = True,
+    ) -> RenderJobInfo:
+        """轮询等待异步渲染任务到达终态（completed/failed/cancelled）。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.1, float(timeout_seconds))
+        interval = max(0.01, float(poll_interval_seconds))
+        while True:
+            info = await self.get_job(job_id)
+            st = info.status.strip().lower()
+            if st in ("completed", "succeeded", "done"):
+                return info
+            if st in ("failed", "error", "cancelled", "canceled"):
+                if raise_on_failure:
+                    raise MorphdocError(
+                        "MORPHDOC_JOB_FAILED",
+                        info.error_message or f"异步渲染任务 {job_id} 结束于异常状态：{info.status}",
+                        status_code=502,
+                        retryable=False,
+                    )
+                return info
+            if loop.time() >= deadline:
+                raise MorphdocError(
+                    "MORPHDOC_RENDER_TIMEOUT",
+                    f"等待异步渲染任务 {job_id} 超时（last status={info.status}）",
+                    status_code=504,
+                    retryable=True,
+                )
+            await asyncio.sleep(interval)
+
     async def download_job_artifact(
         self,
         job_id: str,
         *,
         consume: bool | None = None,
+        expected_format: str | None = None,
         timeout_seconds: float | None = None,
     ) -> bytes:
-        """下载异步渲染任务产物字节流（GET /api/v1/jobs/{jobId}/artifact）。"""
+        """下载异步渲染任务产物字节流（GET /api/v1/jobs/{jobId}/artifact），可选校验二进制魔数。"""
         suffix = ""
         if consume is not None:
             suffix = f"?consume={'true' if consume else 'false'}"
@@ -831,7 +911,10 @@ class MorphdocClient:
             timeout_seconds=timeout_seconds,
             use_semaphore=False,
         )
-        return bytes(resp.content)
+        raw = bytes(resp.content)
+        if expected_format is not None:
+            _validate_binary_magic(raw, expected_format)
+        return raw
 
     async def aclose(self) -> None:
         """释放自持的异步 HTTP 连接池。"""

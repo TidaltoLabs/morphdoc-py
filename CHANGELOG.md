@@ -1,5 +1,10 @@
 # 更新日志（CHANGELOG）
 
+## [0.7.0] - 2026-12-17
+
+- 新增 `deep_merge_config`、请求模型 `RenderRequest.locked_theme`、`parse_theme_summary`、`list_theme_summaries()`、`wait_for_job()`、统一二进制魔数校验 `_validate_binary_magic()` 与增强 HTTP 状态码映射。
+- 随 `markdown-kit` 与 `morphdoc-server` 锁步统一升版至 `0.7.0`。
+
 ## [0.6.0] - 2026-12-15
 
 ### 新增与锁步对齐

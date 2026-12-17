@@ -20,13 +20,15 @@ from tidaltolabs.morphdoc.models import (
     RenderRequest,
     ReportThemeSummary,
     ThemeSummary,
+    deep_merge_config,
     normalize_asset_filename,
     normalize_docx_filename,
     normalize_pdf_filename,
     normalize_themes_payload,
+    parse_theme_summary,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
@@ -48,9 +50,11 @@ __all__ = [
     "RenderedPreviewHtml",
     "ReportThemeSummary",
     "ThemeSummary",
+    "deep_merge_config",
     "normalize_asset_filename",
     "normalize_docx_filename",
     "normalize_pdf_filename",
     "normalize_themes_payload",
+    "parse_theme_summary",
     "strip_loopback_assets",
 ]
