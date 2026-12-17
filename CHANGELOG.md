@@ -1,5 +1,9 @@
 # 更新日志（CHANGELOG）
 
+## [0.7.2] - 2026-12-17
+
+- 随 `markdown-kit` 全生态锁步统一升版至 `0.7.2`。
+
 ## [0.7.1] - 2026-12-17
 
 - 新增纯函数 `build_render_payload()`，并在 `MorphdocClient` 中增加构造级默认预设（`default_theme` / `locked_theme` / `default_margins` / `default_export_config` / `default_echarts_auto_polish` / `default_mermaid_auto_fallback`）及按事件循环隔离复用的 `loop_isolated_client` 选项；
