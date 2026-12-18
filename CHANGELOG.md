@@ -1,5 +1,10 @@
 # 更新日志（CHANGELOG）
 
+## [0.7.4] - 2026-12-18
+
+- 补齐 PEP 561 `py.typed` 类型标记文件并验证打包 wheel 内包含该标记且保持 PEP 420 命名空间纯洁；
+- 随 `markdown-kit` 全生态锁步统一升版至 `0.7.4`。
+
 ## [0.7.3] - 2026-12-18
 
 - `MorphdocClient` 新增 `http_limits` 与 `verify` 参数并统一经 `_build_http_client()` 透传（覆盖 `loop_isolated_client=True` 模式）；
