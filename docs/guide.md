@@ -1,6 +1,6 @@
 # morphdoc-py 使用指南
 
-本指南介绍 `tidaltolabs-morphdoc`（`0.1.1`）在服务端连接治理、HTML 预览净化及异步任务模式下的使用方式。
+本指南介绍 `tidaltolabs-morphdoc`（`0.8.1`）在服务端连接治理、HTML 预览净化及异步任务模式下的使用方式。
 
 ---
 

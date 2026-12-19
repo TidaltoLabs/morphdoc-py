@@ -1,6 +1,6 @@
 # morphdoc-py 完整 API 与参数参考
 
-本文档列出 `tidaltolabs-morphdoc==0.6.0` 的全部导出符号（含向后兼容别名 `PdfRenderClient` / `PdfRenderRequest` / `RenderedPdf` / `RenderedPreviewHtml` / `ReportThemeSummary`）、默认值与异常。
+本文档列出 `tidaltolabs-morphdoc==0.8.1` 的全部导出符号（含向后兼容别名 `PdfRenderClient` / `PdfRenderRequest` / `RenderedPdf` / `RenderedPreviewHtml` / `ReportThemeSummary`）、默认值与异常。
 
 ---
 
