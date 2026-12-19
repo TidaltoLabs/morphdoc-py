@@ -1,5 +1,12 @@
 # 更新日志（CHANGELOG）
 
+## [0.8.0] - 2026-12-19
+
+### 新增与修复
+- `RenderRequest` 新增 `breaks` 与 `enable_block_styler` 可选字段并同步透传至渲染载荷。
+- `RenderJobInfo` 新增 `progress`、`page_count`、`render_ms`、`diagnostics`、`expires_at` 字段，解析器补充 `math.isfinite` 与 `bytearray` 防御。
+- `normalize_themes_payload` 保留服务端新增扩展字段。
+
 ## [0.7.4] - 2026-12-18
 
 - 补齐 PEP 561 `py.typed` 类型标记文件并验证打包 wheel 内包含该标记且保持 PEP 420 命名空间纯洁；

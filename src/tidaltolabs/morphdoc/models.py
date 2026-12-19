@@ -125,6 +125,8 @@ class RenderRequest:
     mermaid_auto_fallback: bool | None = None
     extra_css: str | None = None
     locked_theme: str | None = None
+    breaks: bool | None = None
+    enable_block_styler: bool | None = None
 
     def to_payload(
         self,
@@ -224,6 +226,10 @@ def build_render_payload(
         payload["headerText"] = request.header_text
     if request.footer_text:
         payload["footerText"] = request.footer_text
+    if request.breaks is not None:
+        payload["breaks"] = bool(request.breaks)
+    if request.enable_block_styler is not None:
+        payload["enableBlockStyler"] = bool(request.enable_block_styler)
     return payload
 
 
@@ -307,6 +313,11 @@ class RenderJobInfo:
     theme_id: str
     error_message: str | None = None
     download_url: str | None = None
+    progress: int | None = None
+    page_count: int | None = None
+    render_ms: int | None = None
+    diagnostics: tuple[Any, ...] = ()
+    expires_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -496,16 +507,19 @@ def normalize_themes_payload(
             if isinstance(raw_profiles, Sequence) and not isinstance(raw_profiles, (str, bytes))
             else []
         )
-        out.append(
-            {
-                "id": tid,
-                "name": str(raw.get("name") or tid),
-                "description": str(raw.get("description") or ""),
-                "compatibleProfiles": profiles,
-                "defaultMargins": margins,
-                "defaultCover": bool(raw.get("defaultCover", False)),
-            }
-        )
+        item: dict[str, Any] = {
+            "id": tid,
+            "name": str(raw.get("name") or tid),
+            "description": str(raw.get("description") or ""),
+            "compatibleProfiles": profiles,
+            "defaultMargins": margins,
+            "defaultCover": bool(raw.get("defaultCover", False)),
+        }
+        # 保留 0.8.0+ 服务端主题扩展字段（如 bundled / source / category），不再静默裁剪
+        for key, value in raw.items():
+            if key not in item:
+                item[str(key)] = value
+        out.append(item)
     if order_map is not None:
         out.sort(key=lambda item: order_map[str(item["id"])])
     return out

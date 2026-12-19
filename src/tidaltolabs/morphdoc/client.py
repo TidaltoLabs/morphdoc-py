@@ -1022,6 +1022,25 @@ class MorphdocClient:
             if isinstance(artifact, Mapping) and artifact.get("downloadUrl")
             else None
         )
+        raw_diag = data.get("diagnostics")
+        import math
+
+        diagnostics = (
+            tuple(raw_diag)
+            if isinstance(raw_diag, Sequence) and not isinstance(raw_diag, (str, bytes, bytearray))
+            else ()
+        )
+        raw_progress = data.get("progress")
+        raw_pages = data.get("pageCount")
+        raw_ms = data.get("renderMs")
+
+        def _opt_int(val: Any) -> int | None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return None
+            if isinstance(val, float) and not math.isfinite(val):
+                return None
+            return int(val)
+
         return RenderJobInfo(
             job_id=str(data.get("jobId") or ""),
             status=str(data.get("status") or "queued"),
@@ -1029,6 +1048,11 @@ class MorphdocClient:
             theme_id=str(data.get("themeId") or ""),
             error_message=str(data["errorMessage"]) if data.get("errorMessage") else None,
             download_url=dl_url or (str(data["downloadUrl"]) if data.get("downloadUrl") else None),
+            progress=_opt_int(raw_progress),
+            page_count=_opt_int(raw_pages),
+            render_ms=_opt_int(raw_ms),
+            diagnostics=diagnostics,
+            expires_at=str(data["expiresAt"]) if data.get("expiresAt") else None,
         )
 
     async def submit_job(
