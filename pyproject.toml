@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-morphdoc"
-version = "0.9.1"
+version = "0.9.2"
 description = "TidaltoLabs morphdoc-server 异步 Python SDK（零 Agent 依赖，支持分页 HTML 预览、PDF/DOCX 渲染与异步任务）"
 readme = "README.md"
 license = "Apache-2.0"
